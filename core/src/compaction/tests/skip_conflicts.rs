@@ -20,6 +20,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -31,7 +32,7 @@ use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalog, MemoryCatalogBuilder};
 use iceberg::spec::{
     DataContentType, DataFile, DataFileFormat, FormatVersion, Literal, MAIN_BRANCH, PartitionKey,
-    Schema, Struct, Transform, UnboundPartitionSpec,
+    Schema, Struct, TableMetadataBuilder, Transform, UnboundPartitionSpec,
 };
 use iceberg::table::Table;
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
@@ -48,8 +49,8 @@ use iceberg::writer::file_writer::location_generator::{
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{
-    Catalog, CatalogBuilder, ErrorKind, Namespace, NamespaceIdent, TableCommit, TableCreation,
-    TableIdent,
+    Catalog, CatalogBuilder, ErrorKind, MetadataLocation, Namespace, NamespaceIdent, TableCommit,
+    TableCreation, TableIdent,
 };
 use itertools::Itertools;
 use parquet::file::properties::WriterProperties;
@@ -274,6 +275,36 @@ async fn latest(env: &TestEnv) -> Table {
     env.catalog.load_table(&env.table_ident).await.unwrap()
 }
 
+/// Adds `spec` and makes it the default spec. `Transaction` has no action for this, so the new
+/// metadata is written directly and the table is registered again at the new location.
+async fn set_default_partition_spec(env: &TestEnv, spec: UnboundPartitionSpec) -> Table {
+    let current = latest(env).await;
+    let current_location = current.metadata_location().unwrap().to_owned();
+    let metadata = TableMetadataBuilder::new_from_metadata(
+        current.metadata().clone(),
+        Some(current_location.clone()),
+    )
+    .add_partition_spec(spec)
+    .unwrap()
+    .set_default_partition_spec(TableMetadataBuilder::LAST_ADDED)
+    .unwrap()
+    .build()
+    .unwrap()
+    .metadata;
+    let location = MetadataLocation::from_str(&current_location)
+        .unwrap()
+        .with_next_version();
+    metadata
+        .write_to(current.file_io(), &location)
+        .await
+        .unwrap();
+    env.catalog.drop_table(&env.table_ident).await.unwrap();
+    env.catalog
+        .register_table(&env.table_ident, location.to_string())
+        .await
+        .unwrap()
+}
+
 /// `None` for an unpartitioned table, otherwise the partition whose `name` is `name`.
 fn partition_key_for(table: &Table, name: &str) -> Option<PartitionKey> {
     let spec = table.metadata().default_partition_spec();
@@ -374,13 +405,17 @@ async fn write_position_delete_file(
         .unwrap()
 }
 
-/// Deletes every row whose `name` is in `names`, from the data files that are older.
+/// Deletes every row whose `name` is in `names`, from the data files that are older. On a
+/// partitioned table the delete is scoped to the partition of the default spec whose value is
+/// the one name in `names`.
 async fn write_equality_delete_file(
     table: &Table,
     warehouse_location: &str,
     names: &[&str],
 ) -> DataFile {
     let schema = table.metadata().current_schema().clone();
+    let partition_key = partition_key_for(table, names[0]);
+    assert!(partition_key.is_none() || names.iter().all_equal());
     let name_only = Arc::new(
         Schema::builder()
             .with_fields(vec![schema.field_by_id(2).unwrap().clone()])
@@ -391,7 +426,7 @@ async fn write_equality_delete_file(
         rolling_writer_builder(table, warehouse_location, name_only),
         EqualityDeleteWriterConfig::new(vec![2], schema.clone()).unwrap(),
     )
-    .build(None)
+    .build(partition_key)
     .await
     .unwrap();
     let rows = names.iter().map(|name| (0, *name)).collect_vec();
@@ -1327,6 +1362,50 @@ async fn test_skipping_commit_commits_everything_for_unrelated_concurrent_writes
 
     assert!(commit.skipped.is_empty());
     assert_eq!(commit.committed.len(), 2);
+    assert_commit_preserves_table(&env, current_snapshot_id(&before), &commit).await;
+}
+
+/// With the starting sequence number pinned, a new partition-scoped equality delete still applies
+/// to an input, but not to outputs that the rewrite moved to another partition spec. The group
+/// must be left out, or the deleted rows come back.
+#[tokio::test]
+async fn test_skipping_commit_leaves_out_group_moved_to_new_spec_under_new_equality_delete() {
+    let env = create_env(FormatVersion::V3, true, &[]).await;
+    let wh = &env.warehouse_location;
+    let bob = write_data_file(&env.table, wh, &[(1, "Bob"), (2, "Bob")]).await;
+    let cleo = write_data_file(&env.table, wh, &[(11, "Cleo"), (12, "Cleo")]).await;
+    let appended = append_and_commit(&env.table, env.catalog.as_ref(), vec![
+        bob.clone(),
+        cleo.clone(),
+    ])
+    .await;
+    let old_spec_id = appended.metadata().default_partition_spec_id();
+    let planned = set_default_partition_spec(&env, UnboundPartitionSpec::builder().build()).await;
+    assert_ne!(planned.metadata().default_partition_spec_id(), old_spec_id);
+
+    let compaction = build_compaction(env.catalog.clone(), &env.table_ident, None);
+    let results = rewrite_groups(&compaction, &planned, &[vec![&bob], vec![&cleo]]).await;
+    assert!(results.iter().all(|result| {
+        result
+            .output_data_files
+            .iter()
+            .all(|file| file.partition_spec_id() != old_spec_id)
+    }));
+
+    let equality_delete = write_equality_delete_file(&appended, wh, &["Bob"]).await;
+    assert_eq!(equality_delete.partition_spec_id(), old_spec_id);
+    append_and_commit(&planned, env.catalog.as_ref(), vec![equality_delete]).await;
+    let before = latest(&env).await;
+    assert_eq!(scan_rows(&before).await, vec!["11|Cleo", "12|Cleo"]);
+    assert_strict_commit_rejects(&compaction, &results, &[&bob]).await;
+
+    let commit = compaction
+        .commit_rewrite_results_skipping_conflicts(results)
+        .await
+        .unwrap();
+
+    assert_eq!(group_inputs(&commit.skipped), vec![paths(&[&bob])]);
+    assert_eq!(commit.committed.len(), 1);
     assert_commit_preserves_table(&env, current_snapshot_id(&before), &commit).await;
 }
 
