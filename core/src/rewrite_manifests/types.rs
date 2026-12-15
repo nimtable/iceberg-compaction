@@ -32,12 +32,13 @@ pub struct BatchedRewriteManifestsConfig {
     /// Maximum manifests loaded at once by each
     /// [`rewrite_manifest_batch`](super::rewrite_manifest_batch) call. Must be at least 1.
     pub load_concurrency: usize,
-    /// If set, [`plan_manifest_batches`](super::plan_manifest_batches) returns
-    /// [`PlanOutcome::ReadAmplificationTooHigh`], so the caller falls back to a global
-    /// rewrite, when the batches would read more than
-    /// this many times as many manifests as a global rewrite: the inputs of all batches,
-    /// counted once per batch, over the distinct inputs. Manifests without live entries
-    /// aren't read and don't count. Must be at least 1. `None` never falls back.
+    /// If set, [`plan_manifest_batches`](super::plan_manifest_batches) merges batches
+    /// until they read at most this many times as many manifests as a rewrite in one
+    /// batch: the inputs of all batches, counted once per batch, over the distinct
+    /// inputs. It first plans around larger targets and, if that isn't enough, as when
+    /// most manifests span most of the first field's values, plans one batch per
+    /// partition spec, which reads every manifest once. Manifests without live entries
+    /// aren't read and don't count. Must be at least 1. `None` never merges.
     pub max_read_amplification: Option<f64>,
 }
 
@@ -55,6 +56,9 @@ pub struct ManifestRewritePlan {
     pub(super) batches: Vec<ManifestBatch>,
     pub(super) batch_groups: Vec<usize>,
     pub(super) read_amplification: Option<f64>,
+    pub(super) merged_for_read_amplification: bool,
+    pub(super) unresolvable_specs: Vec<i32>,
+    pub(super) counted_manifests: usize,
 }
 
 impl ManifestRewritePlan {
@@ -105,6 +109,27 @@ impl ManifestRewritePlan {
     pub fn read_amplification(&self) -> Option<f64> {
         self.read_amplification
     }
+
+    /// Whether the batches were merged to stay under
+    /// [`max_read_amplification`](BatchedRewriteManifestsConfig::max_read_amplification).
+    pub fn merged_for_read_amplification(&self) -> bool {
+        self.merged_for_read_amplification
+    }
+
+    /// Partition specs with manifests that need rewriting but whose partition type can't
+    /// be resolved against the table's current schema, for example because a source
+    /// column was dropped. A manifest writer needs that type, so their manifests are left
+    /// as they are, except those without live entries, which are still dropped.
+    pub fn unresolvable_specs(&self) -> &[i32] {
+        &self.unresolvable_specs
+    }
+
+    /// Data manifests the planner loaded because the manifest list doesn't give their
+    /// added or existing file count, as some V1 manifest lists don't. The plan's inputs
+    /// carry the counted values.
+    pub fn counted_manifests(&self) -> usize {
+        self.counted_manifests
+    }
 }
 
 /// The result of [`plan_manifest_batches`](super::plan_manifest_batches).
@@ -112,17 +137,8 @@ impl ManifestRewritePlan {
 pub enum PlanOutcome {
     /// The batches to rewrite; none if nothing needs rewriting.
     Planned(ManifestRewritePlan),
-    /// The rewrite can't usefully or safely be split; rewrite globally instead.
-    Unsplittable(UnsplittableReason),
-    /// The batches would read more manifests than
-    /// [`max_read_amplification`](BatchedRewriteManifestsConfig::max_read_amplification)
-    /// allows; rewrite globally instead.
-    ReadAmplificationTooHigh {
-        /// The plan's [`read_amplification`](ManifestRewritePlan::read_amplification).
-        ratio: f64,
-        /// The configured limit.
-        max: f64,
-    },
+    /// The branch has nothing a manifest rewrite may touch.
+    Skipped(SkipReason),
 }
 
 impl PlanOutcome {
@@ -130,34 +146,21 @@ impl PlanOutcome {
     pub fn into_plan(self) -> Option<ManifestRewritePlan> {
         match self {
             Self::Planned(plan) => Some(plan),
-            Self::Unsplittable(_) | Self::ReadAmplificationTooHigh { .. } => None,
+            Self::Skipped(_) => None,
         }
     }
 }
 
 /// Why [`plan_manifest_batches`](super::plan_manifest_batches) returned
-/// [`PlanOutcome::Unsplittable`].
+/// [`PlanOutcome::Skipped`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum UnsplittableReason {
-    /// The branch has no snapshot, so a global rewrite does nothing.
+pub enum SkipReason {
+    /// The branch has no snapshot, so there are no manifests.
     NoSnapshot,
-    /// `clustered_fields` is `0`, so there is no key to split by.
-    NoClusterKey,
-    /// The live manifests together show at most one first-field value, as in an
-    /// unpartitioned table, or one whose first field is always null. Nulls count as a
-    /// value, and so do all manifests of a spec whose bounds are unusable.
-    SingleFirstFieldValue,
-    /// A partition spec with manifests to rewrite has a first field whose type can't be
-    /// resolved against the table's current schema, for example because its source column
-    /// was dropped. The batches' writers need that type, so every such batch would fail.
-    UnresolvableFirstField,
-    /// A data manifest doesn't list its added or existing file count, as some V1 manifest
-    /// lists don't. The commit verifies each batch against those counts, so every batch
-    /// reading the manifest would be dropped.
-    MissingFileCounts,
-    /// The table is encrypted, by the `encryption.key-id` table property or by a manifest
-    /// with key metadata, which batches can't write.
+    /// The table is encrypted, by the `encryption.key-id` table property, an encryption
+    /// manager or a manifest with key metadata. Batches can't write encrypted manifests,
+    /// and plaintext manifests must not be added to an encrypted table.
     Encrypted,
 }
 

@@ -356,7 +356,7 @@ mod tests {
 
     use iceberg::spec::{
         DataFile, Datum, FormatVersion, Literal, MAIN_BRANCH, ManifestContentType, ManifestFile,
-        Operation,
+        Operation, UnboundPartitionSpec,
     };
 
     use super::super::planner::batch_groups;
@@ -367,7 +367,7 @@ mod tests {
         register_evolved, rewrite_all, set_table_property, table_with_existing_and_added_entries,
         table_with_snapshots, test_schema,
     };
-    use super::super::types::FirstFieldRange;
+    use super::super::types::{BatchedRewriteManifestsConfig, FirstFieldRange};
     use super::super::{needs_manifest_rewrite, plan_manifest_batches, rewrite_manifest_batch};
     use super::*;
 
@@ -1236,6 +1236,111 @@ mod tests {
         // Main was not touched.
         assert_eq!(after.metadata().current_snapshot_id(), main_snapshot);
         assert_eq!(manifests_of(&after, MAIN_BRANCH).await, main_manifests);
+    }
+
+    #[tokio::test]
+    async fn batched_rewrite_rewrites_a_table_with_one_first_field_value_in_one_batch() {
+        let (env, table) =
+            table_with_snapshots(&[&[(1, "a"), (1, "b")], &[(1, "a")], &[(1, "c")]]).await;
+        let before = live_entries(&table).await;
+
+        let (plan, after) = batched_rewrite(&env, &table, MAIN_BRANCH, 1).await;
+
+        assert_eq!(plan.batches().len(), 1);
+        assert!(!plan.merged_for_read_amplification());
+        assert_eq!(plan.read_amplification(), Some(1.0));
+        assert_eq!(live_entries(&after).await, before);
+        assert_eq!(
+            keys_per_manifest(&after, &data_manifests(&after).await).await,
+            vec![BTreeSet::from([key(1)])]
+        );
+        assert!(
+            !needs_manifest_rewrite(&after, MAIN_BRANCH, 1, LOAD_CONCURRENCY)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn batched_rewrite_rewrites_an_unpartitioned_table_in_one_batch() {
+        let env = create_env(
+            test_schema(),
+            UnboundPartitionSpec::builder().build(),
+            FormatVersion::V2,
+            &[],
+        )
+        .await;
+        let mut table = env.table.clone();
+        for snapshot in 0..3 {
+            let files = (0..2)
+                .map(|seq| file(0, vec![], &format!("{snapshot}-{seq}")))
+                .collect();
+            table = append_files(&env, &table, MAIN_BRANCH, files).await;
+        }
+        let before = live_entries(&table).await;
+        assert_eq!(before.len(), 6);
+
+        let (plan, after) = batched_rewrite(&env, &table, MAIN_BRANCH, 1).await;
+
+        assert_eq!(plan.batches().len(), 1);
+        assert_eq!(plan.batches()[0].range(), &FirstFieldRange::All);
+        assert_eq!(plan.batches()[0].inputs().len(), 3);
+        assert_eq!(live_entries(&after).await, before);
+        assert_eq!(data_manifests(&after).await.len(), 1);
+        assert!(
+            !needs_manifest_rewrite(&after, MAIN_BRANCH, 1, LOAD_CONCURRENCY)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn batched_rewrite_merges_batches_that_would_reread_too_much() {
+        let snapshots: Vec<Vec<(i32, &str)>> = (1..=6)
+            .map(|first| (first..first + 4).map(|id| (id, "a")).collect())
+            .collect();
+        let snapshots: Vec<&[(i32, &str)]> = snapshots.iter().map(Vec::as_slice).collect();
+        let (env, table) = table_with_snapshots(&snapshots).await;
+        let before = live_entries(&table).await;
+        let split = plan_of(&table, 1).await;
+        assert!(split.batches().len() > 1);
+        assert!(split.read_amplification().unwrap() > 1.0);
+
+        let config = BatchedRewriteManifestsConfig {
+            max_read_amplification: Some(1.0),
+            ..batch_config(1)
+        };
+        let plan = plan_manifest_batches(&table, MAIN_BRANCH, 1, &config)
+            .await
+            .unwrap()
+            .into_plan()
+            .unwrap();
+        assert!(plan.merged_for_read_amplification());
+        assert_eq!(plan.read_amplification(), Some(1.0));
+        assert_eq!(plan.batches().len(), 1);
+        let rewritten = rewrite_all(&table, &plan, &config).await;
+        let committed = commit_manifest_batches(
+            env.catalog.as_ref(),
+            &table,
+            &plan,
+            ok(rewritten),
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (committed.batches_failed(), committed.batches_dropped()),
+            (0, 0)
+        );
+
+        let after = committed.table;
+        assert_eq!(live_entries(&after).await, before);
+        assert_eq!(
+            keys_per_manifest(&after, &data_manifests(&after).await).await,
+            (1..=9)
+                .map(|id| BTreeSet::from([key(id)]))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]

@@ -5,12 +5,14 @@
 //! of several ranges is read by each of those batches; each batch writes only the entries
 //! in its range.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use iceberg::spec::{
-    Datum, ManifestContentType, ManifestFile, PrimitiveLiteral, PrimitiveType, Type,
+    Datum, ManifestContentType, ManifestFile, ManifestStatus, PrimitiveType, Type,
 };
 use iceberg::table::Table;
+use tokio::task::JoinSet;
 
 use super::classify::{
     SummaryClass, SummaryKey, classify_from_summary, is_cross_snapshot_duplicate,
@@ -19,7 +21,7 @@ use super::rewrite::is_encrypted;
 use super::sweep::{Extent, Limits, OverlapIndex, ValueExtent, choose_cuts, decode_extent};
 use super::types::{
     BatchedRewriteManifestsConfig, FirstFieldRange, ManifestBatch, ManifestRewritePlan,
-    PlanOutcome, UnsplittableReason, order,
+    PlanOutcome, SkipReason, order,
 };
 use crate::{CompactionError, Result};
 
@@ -86,23 +88,39 @@ impl BatchedRewriteManifestsConfig {
 ///
 /// Null values form their own batch.
 ///
+/// Every table with a snapshot gets a plan, whatever its shape:
+///
+/// - A spec whose manifests can't be cut apart is rewritten in one batch: an
+///   unpartitioned spec, one whose manifests all hold the same first-field value, or one
+///   without usable first-field bounds.
+/// - If the batches would read more manifests than
+///   [`max_read_amplification`](BatchedRewriteManifestsConfig::max_read_amplification)
+///   allows, as when most manifests span most of the first field's values, batches are
+///   merged until they don't: the plan is made again around doubled targets and, if no
+///   cut is left to remove, with one batch per spec. The plan says so in
+///   [`merged_for_read_amplification`](ManifestRewritePlan::merged_for_read_amplification).
+/// - A data manifest whose added or existing file count the manifest list doesn't give,
+///   as some V1 manifest lists don't, is loaded and its entries are counted, at most
+///   [`load_concurrency`](BatchedRewriteManifestsConfig::load_concurrency) at a time. The
+///   commit verifies each batch against those counts.
+/// - A spec whose partition type can't be resolved against the table's current schema
+///   keeps its manifests, because a manifest writer needs that type. The plan lists it in
+///   [`unresolvable_specs`](ManifestRewritePlan::unresolvable_specs).
+///
 /// The plan reserves the snapshot id of the rewrite's commit.
 ///
-/// Returns [`PlanOutcome::Unsplittable`] if the rewrite can't usefully or safely be split,
-/// with the [`UnsplittableReason`], and [`PlanOutcome::ReadAmplificationTooHigh`] if the
-/// batches would read more manifests than
-/// [`max_read_amplification`](BatchedRewriteManifestsConfig::max_read_amplification)
-/// allows, as when most manifests span most of the first field's values. Callers should
-/// then fall back to a global rewrite.
+/// Returns [`PlanOutcome::Skipped`] if the branch has no snapshot or the table is
+/// encrypted, with the [`SkipReason`].
 ///
 /// If nothing needs rewriting the plan has no batches; call
 /// [`needs_manifest_rewrite`](super::needs_manifest_rewrite) first to avoid planning.
 ///
 /// # Errors
 ///
-/// Returns [`CompactionError::Config`] if a limit in `config` is `0`, its
-/// `max_read_amplification` is below 1 or not finite, or `branch` is a tag, and
-/// [`CompactionError::Iceberg`] if the manifest list cannot be read.
+/// Returns [`CompactionError::Config`] if a limit in `config` or `clustered_fields` is
+/// `0`, `config`'s `max_read_amplification` is below 1 or not finite, or `branch` is a
+/// tag, and [`CompactionError::Iceberg`] if the manifest list, or a manifest without
+/// file counts, cannot be read.
 pub async fn plan_manifest_batches(
     table: &Table,
     branch: &str,
@@ -110,10 +128,15 @@ pub async fn plan_manifest_batches(
     config: &BatchedRewriteManifestsConfig,
 ) -> Result<PlanOutcome> {
     config.validate()?;
+    if clustered_fields == 0 {
+        return Err(CompactionError::Config(
+            "clustered_fields must be at least 1".to_owned(),
+        ));
+    }
 
     let metadata = table.metadata_ref();
     let Some(snapshot) = metadata.snapshot_for_ref(branch) else {
-        return Ok(PlanOutcome::Unsplittable(UnsplittableReason::NoSnapshot));
+        return Ok(PlanOutcome::Skipped(SkipReason::NoSnapshot));
     };
     if metadata
         .refs()
@@ -129,8 +152,10 @@ pub async fn plan_manifest_batches(
         .get_manifest_list(snapshot, &metadata)
         .await?;
     if is_encrypted(table, manifest_list.entries()) {
-        return Ok(PlanOutcome::Unsplittable(UnsplittableReason::Encrypted));
+        return Ok(PlanOutcome::Skipped(SkipReason::Encrypted));
     }
+    let (manifests, counted_manifests) =
+        with_file_counts(table, manifest_list.entries(), config.load_concurrency).await?;
 
     let first_fields = metadata
         .partition_specs_iter()
@@ -151,18 +176,7 @@ pub async fn plan_manifest_batches(
         })
         .collect();
 
-    let split = match plan_batches(
-        manifest_list.entries(),
-        &first_fields,
-        clustered_fields,
-        config,
-    ) {
-        Ok(split) => split,
-        Err(Fallback::Unsplittable(reason)) => return Ok(PlanOutcome::Unsplittable(reason)),
-        Err(Fallback::ReadAmplificationTooHigh { ratio, max }) => {
-            return Ok(PlanOutcome::ReadAmplificationTooHigh { ratio, max });
-        }
-    };
+    let split = plan_batches(&manifests, &first_fields, clustered_fields, config);
     let batch_groups = batch_groups(&split.batches);
     Ok(PlanOutcome::Planned(ManifestRewritePlan {
         branch: branch.to_owned(),
@@ -174,7 +188,77 @@ pub async fn plan_manifest_batches(
         batches: split.batches,
         batch_groups,
         read_amplification: split.read_amplification,
+        merged_for_read_amplification: split.merged,
+        unresolvable_specs: split.unresolvable_specs,
+        counted_manifests,
     }))
+}
+
+/// Returns `manifests` with the file counts the manifest list doesn't give for a data
+/// manifest counted from the manifest's entries, and how many manifests were loaded for
+/// it, at most `load_concurrency` at a time. Borrows `manifests` if none was.
+pub(super) async fn with_file_counts<'a>(
+    table: &Table,
+    manifests: &'a [ManifestFile],
+    load_concurrency: usize,
+) -> Result<(Cow<'a, [ManifestFile]>, usize)> {
+    let uncounted: Vec<usize> = manifests
+        .iter()
+        .enumerate()
+        .filter(|(_, manifest)| {
+            manifest.content == ManifestContentType::Data
+                && (manifest.added_files_count.is_none() || manifest.existing_files_count.is_none())
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if uncounted.is_empty() {
+        return Ok((Cow::Borrowed(manifests), 0));
+    }
+
+    // Each task owns its `ManifestFile` and `FileIO` clone so the future stays `Send`.
+    // Dropping the `JoinSet` on an early return aborts the loads still in flight.
+    type Count = iceberg::Result<(usize, u32, u32, u32)>;
+    let mut pending = uncounted.iter().copied();
+    let mut loads: JoinSet<Count> = JoinSet::new();
+    let spawn_next = |loads: &mut JoinSet<Count>, pending: &mut dyn Iterator<Item = usize>| {
+        if let Some(index) = pending.next() {
+            let manifest_file = manifests[index].clone();
+            let file_io = table.file_io().clone();
+            loads.spawn(async move {
+                let manifest = manifest_file.load_manifest(&file_io).await?;
+                let (mut added, mut existing, mut deleted) = (0u32, 0u32, 0u32);
+                for entry in manifest.entries() {
+                    let count = match entry.status() {
+                        ManifestStatus::Added => &mut added,
+                        ManifestStatus::Existing => &mut existing,
+                        ManifestStatus::Deleted => &mut deleted,
+                    };
+                    *count = count.saturating_add(1);
+                }
+                Ok((index, added, existing, deleted))
+            });
+        }
+    };
+    for _ in 0..load_concurrency {
+        spawn_next(&mut loads, &mut pending);
+    }
+
+    let mut counted = manifests.to_vec();
+    while let Some(joined) = loads.join_next().await {
+        spawn_next(&mut loads, &mut pending);
+        let (index, added, existing, deleted) = joined
+            .map_err(|err| {
+                CompactionError::Execution(format!(
+                    "Manifest load task failed while counting files: {err}"
+                ))
+            })?
+            .map_err(CompactionError::Iceberg)?;
+        let manifest = &mut counted[index];
+        manifest.added_files_count.get_or_insert(added);
+        manifest.existing_files_count.get_or_insert(existing);
+        manifest.deleted_files_count.get_or_insert(deleted);
+    }
+    Ok((Cow::Owned(counted), uncounted.len()))
 }
 
 /// For each batch, its group: batches linked by shared input manifests, directly or
@@ -245,54 +329,40 @@ struct Candidate {
     weight: u64,
 }
 
-/// One distinct first-field value of a spec, for deciding whether the table can be split.
-#[derive(Hash, PartialEq, Eq)]
-enum Point {
-    Unknown,
-    Null,
-    Value(PrimitiveLiteral),
-}
-
 /// Batches planned by [`plan_batches`].
 #[derive(Debug)]
 pub(super) struct Split {
     pub(super) batches: Vec<ManifestBatch>,
     /// See [`ManifestRewritePlan::read_amplification`].
     pub(super) read_amplification: Option<f64>,
+    /// See [`ManifestRewritePlan::merged_for_read_amplification`].
+    pub(super) merged: bool,
+    /// See [`ManifestRewritePlan::unresolvable_specs`].
+    pub(super) unresolvable_specs: Vec<i32>,
 }
 
-/// Why [`plan_batches`] didn't split the manifests; [`PlanOutcome`] without a plan.
-#[derive(Debug, PartialEq)]
-pub(super) enum Fallback {
-    Unsplittable(UnsplittableReason),
-    ReadAmplificationTooHigh { ratio: f64, max: f64 },
+/// How finely [`assemble`] cuts each spec's manifests into batches.
+#[derive(Clone, Copy)]
+enum Granularity {
+    /// Ranges of the first field, planned around these limits.
+    Cut(Limits),
+    /// One batch per spec.
+    Unsplit,
 }
 
-/// The pure core of [`plan_manifest_batches`].
+/// The pure core of [`plan_manifest_batches`]. `clustered_fields` must be at least 1.
 pub(super) fn plan_batches(
     manifests: &[ManifestFile],
     first_fields: &HashMap<i32, FirstField>,
     clustered_fields: usize,
     config: &BatchedRewriteManifestsConfig,
-) -> std::result::Result<Split, Fallback> {
-    if clustered_fields == 0 {
-        return Err(Fallback::Unsplittable(UnsplittableReason::NoClusterKey));
-    }
-
+) -> Split {
     let mut no_live: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
     let mut live: Vec<(Candidate, SummaryClass)> = Vec::new();
     for (index, manifest) in manifests.iter().enumerate() {
         if manifest.content != ManifestContentType::Data {
             continue;
         }
-        // The commit checks each group's written entries against these counts.
-        let (Some(added), Some(existing)) =
-            (manifest.added_files_count, manifest.existing_files_count)
-        else {
-            return Err(Fallback::Unsplittable(
-                UnsplittableReason::MissingFileCounts,
-            ));
-        };
         match classify_from_summary(manifest, clustered_fields) {
             SummaryClass::NoLiveEntries => no_live
                 .entry(manifest.partition_spec_id)
@@ -303,7 +373,11 @@ pub(super) fn plan_batches(
                     Some(FirstField::Typed(ty)) => decode_extent(manifest, ty),
                     _ => Extent::Wide,
                 };
-                let weight = u64::from(added) + u64::from(existing);
+                // `plan_manifest_batches` counts the files of a manifest the list has no
+                // counts for. One still without counts weighs nothing here, and the
+                // commit drops the batches that read it.
+                let weight = u64::from(manifest.added_files_count.unwrap_or(0))
+                    + u64::from(manifest.existing_files_count.unwrap_or(0));
                 live.push((
                     Candidate {
                         index,
@@ -314,12 +388,6 @@ pub(super) fn plan_batches(
                 ));
             }
         }
-    }
-
-    if distinct_points(manifests, &live) <= 1 {
-        return Err(Fallback::Unsplittable(
-            UnsplittableReason::SingleFirstFieldValue,
-        ));
     }
 
     // A key shared across snapshots makes all of its manifests dirty, not just the later ones.
@@ -337,13 +405,13 @@ pub(super) fn plan_batches(
         }
     }
 
-    let mut specs: BTreeMap<i32, (Vec<Candidate>, Vec<Candidate>)> = BTreeMap::new();
+    let mut by_spec: BTreeMap<i32, (Vec<Candidate>, Vec<Candidate>)> = BTreeMap::new();
     for (candidate, class) in live {
         let dirty = match &class {
             SummaryClass::SingleKey(key) => duplicated_keys.contains(key),
             _ => true,
         };
-        let (dirty_set, clean_set) = specs
+        let (dirty_set, clean_set) = by_spec
             .entry(manifests[candidate.index].partition_spec_id)
             .or_default();
         if dirty {
@@ -353,11 +421,10 @@ pub(super) fn plan_batches(
         }
     }
 
-    let mut batches = Vec::new();
-    // Live inputs read by the batches, counted once per batch and once overall.
-    let mut reads = 0usize;
-    let mut distinct_reads = 0usize;
-    for (spec_id, (mut dirty, clean)) in specs {
+    // Each spec with manifests to rewrite, and those manifests.
+    let mut specs: Vec<(i32, Vec<Candidate>)> = Vec::new();
+    let mut unresolvable_specs = Vec::new();
+    for (spec_id, (mut dirty, clean)) in by_spec {
         // Checked against the originally dirty manifests only: a clean single-key manifest
         // can only overlap another clean one on a key that the dirty manifest also holds.
         if dirty.is_empty() {
@@ -367,9 +434,8 @@ pub(super) fn plan_batches(
             first_fields.get(&spec_id),
             Some(FirstField::Unpartitioned | FirstField::Typed(_))
         ) {
-            return Err(Fallback::Unsplittable(
-                UnsplittableReason::UnresolvableFirstField,
-            ));
+            unresolvable_specs.push(spec_id);
+            continue;
         }
         let dirty_extents = OverlapIndex::new(dirty.iter().map(|d| &d.extent));
         let overlapped: Vec<Candidate> = clean
@@ -377,11 +443,74 @@ pub(super) fn plan_batches(
             .filter(|c| dirty_extents.overlaps(&c.extent))
             .collect();
         dirty.extend(overlapped);
+        specs.push((spec_id, dirty));
+    }
 
-        let mut ranges = split_spec(&dirty, config);
+    // Merge batches while they reread too much: larger targets leave fewer cuts for a
+    // manifest to straddle, and one batch per spec reads every manifest once.
+    let mut limits = config.limits();
+    let mut granularity = Granularity::Cut(limits);
+    let mut merged = false;
+    loop {
+        let assembled = assemble(manifests, &specs, &no_live, granularity);
+        let over_limit = match (assembled.read_amplification, config.max_read_amplification) {
+            (Some(ratio), Some(max)) => ratio > max,
+            _ => false,
+        };
+        if !over_limit || matches!(granularity, Granularity::Unsplit) {
+            return Split {
+                batches: assembled.batches,
+                read_amplification: assembled.read_amplification,
+                merged,
+                unresolvable_specs,
+            };
+        }
+        merged = true;
+        let doubled = limits.doubled();
+        granularity = if assembled.has_removable_cut && doubled != limits {
+            limits = doubled;
+            Granularity::Cut(limits)
+        } else {
+            Granularity::Unsplit
+        };
+    }
+}
+
+/// Batches of one [`Granularity`].
+struct Assembled {
+    batches: Vec<ManifestBatch>,
+    read_amplification: Option<f64>,
+    /// Some spec has several value ranges, so larger limits can still merge batches.
+    has_removable_cut: bool,
+}
+
+fn assemble(
+    manifests: &[ManifestFile],
+    specs: &[(i32, Vec<Candidate>)],
+    no_live: &BTreeMap<i32, Vec<usize>>,
+    granularity: Granularity,
+) -> Assembled {
+    let mut batches = Vec::new();
+    // Live inputs read by the batches, counted once per batch and once overall.
+    let mut reads = 0usize;
+    let mut distinct_reads = 0usize;
+    let mut has_removable_cut = false;
+    for (spec_id, dirty) in specs {
+        let mut ranges = match granularity {
+            Granularity::Cut(limits) => split_spec(dirty, limits),
+            Granularity::Unsplit => vec![(
+                FirstFieldRange::All,
+                dirty.iter().map(|candidate| candidate.index).collect(),
+            )],
+        };
+        has_removable_cut |= ranges
+            .iter()
+            .filter(|(range, _)| matches!(range, FirstFieldRange::Values { .. }))
+            .count()
+            > 1;
         distinct_reads += dirty.len();
         reads += ranges.iter().map(|(_, inputs)| inputs.len()).sum::<usize>();
-        for index in no_live.remove(&spec_id).unwrap_or_default() {
+        for &index in no_live.get(spec_id).into_iter().flatten() {
             if let Some((_, inputs)) = ranges.iter_mut().min_by_key(|(_, inputs)| inputs.len()) {
                 inputs.push(index);
             }
@@ -390,58 +519,33 @@ pub(super) fn plan_batches(
             inputs.sort_unstable();
             batches.push(ManifestBatch {
                 index: batches.len(),
-                partition_spec_id: spec_id,
+                partition_spec_id: *spec_id,
                 range,
                 inputs: inputs.into_iter().map(|i| manifests[i].clone()).collect(),
             });
         }
     }
-    // Like a global rewrite, a rewrite drops every manifest without live entries, including
-    // those of specs with nothing else to rewrite. Such a batch writes nothing, so it needs
-    // no writer and no resolvable first-field type.
-    if batches.is_empty() {
-        no_live.clear();
-    }
-    for (spec_id, inputs) in no_live {
-        batches.push(ManifestBatch {
-            index: batches.len(),
-            partition_spec_id: spec_id,
-            range: FirstFieldRange::All,
-            inputs: inputs.into_iter().map(|i| manifests[i].clone()).collect(),
-        });
-    }
-    let read_amplification = (distinct_reads > 0).then(|| reads as f64 / distinct_reads as f64);
-    if let (Some(ratio), Some(max)) = (read_amplification, config.max_read_amplification)
-        && ratio > max
-    {
-        return Err(Fallback::ReadAmplificationTooHigh { ratio, max });
-    }
-    Ok(Split {
-        batches,
-        read_amplification,
-    })
-}
-
-fn distinct_points(manifests: &[ManifestFile], live: &[(Candidate, SummaryClass)]) -> usize {
-    let mut points: HashSet<(i32, Point)> = HashSet::new();
-    for (candidate, _) in live {
-        let spec_id = manifests[candidate.index].partition_spec_id;
-        match &candidate.extent {
-            Extent::Wide => {
-                points.insert((spec_id, Point::Unknown));
+    // A rewrite drops every manifest without live entries, including those of specs with
+    // nothing else to rewrite. Such a batch writes nothing, so it needs no writer and no
+    // resolvable first-field type.
+    if !batches.is_empty() {
+        for (spec_id, inputs) in no_live {
+            if specs.iter().any(|(planned, _)| planned == spec_id) {
+                continue;
             }
-            Extent::Known { values, has_null } => {
-                if let Some((lower, upper)) = values {
-                    points.insert((spec_id, Point::Value(lower.literal().clone())));
-                    points.insert((spec_id, Point::Value(upper.literal().clone())));
-                }
-                if *has_null {
-                    points.insert((spec_id, Point::Null));
-                }
-            }
+            batches.push(ManifestBatch {
+                index: batches.len(),
+                partition_spec_id: *spec_id,
+                range: FirstFieldRange::All,
+                inputs: inputs.iter().map(|&i| manifests[i].clone()).collect(),
+            });
         }
     }
-    points.len()
+    Assembled {
+        batches,
+        read_amplification: (distinct_reads > 0).then(|| reads as f64 / distinct_reads as f64),
+        has_removable_cut,
+    }
 }
 
 /// Splits the manifests of one spec, all of which need rewriting, into ranges and the
@@ -451,10 +555,7 @@ fn distinct_points(manifests: &[ManifestFile], live: &[(Candidate, SummaryClass)
 /// null, and a manifest joins every range that intersects its extent (all ranges, if it
 /// is wide). Together that means each entry of a manifest lies in exactly one of the
 /// ranges that read the manifest.
-fn split_spec(
-    dirty: &[Candidate],
-    config: &BatchedRewriteManifestsConfig,
-) -> Vec<(FirstFieldRange, Vec<usize>)> {
+fn split_spec(dirty: &[Candidate], limits: Limits) -> Vec<(FirstFieldRange, Vec<usize>)> {
     let wide: Vec<usize> = dirty
         .iter()
         .filter(|c| c.extent == Extent::Wide)
@@ -487,7 +588,7 @@ fn split_spec(
                     weight: c.weight,
                 })
                 .collect(),
-            config.limits(),
+            limits,
         );
         // Range `k` holds the values from cut `k - 1` (inclusive) to cut `k` (exclusive),
         // and the cuts ascend, so a manifest joins the ranges from the one holding its
@@ -749,14 +850,10 @@ mod tests {
     fn plan(
         manifests: &[ManifestFile],
         config: &BatchedRewriteManifestsConfig,
-    ) -> std::result::Result<Vec<ManifestBatch>, Fallback> {
-        let batches = plan_batches(manifests, &int_field(), 1, config)?.batches;
+    ) -> Vec<ManifestBatch> {
+        let batches = plan_batches(manifests, &int_field(), 1, config).batches;
         assert_coverage(&batches);
-        Ok(batches)
-    }
-
-    fn unsplittable(reason: UnsplittableReason) -> std::result::Result<usize, Fallback> {
-        Err(Fallback::Unsplittable(reason))
+        batches
     }
 
     #[test]
@@ -774,7 +871,7 @@ mod tests {
             key("duplicate-1", 30, 7),
             key("duplicate-2", 30, 8),
         ];
-        let batches = plan(&manifests, &roomy()).unwrap();
+        let batches = plan(&manifests, &roomy());
         assert_eq!(layout(&batches), vec![expect(0, "(-inf,+inf)", &[
             "mixed",
             "overlapped",
@@ -793,7 +890,7 @@ mod tests {
             span("c", 3, 6),
             span("d", 7, 9),
         ];
-        let batches = plan(&manifests, &config(1_000_000, 2)).unwrap();
+        let batches = plan(&manifests, &config(1_000_000, 2));
         assert_eq!(layout(&batches), vec![
             expect(0, "(-inf,2)", &["a"]),
             expect(0, "[2,7)", &["a", "b", "c"]),
@@ -807,7 +904,7 @@ mod tests {
             span("c", 6, 8),
             span("d", 7, 9),
         ];
-        let batches = plan(&manifests, &config(1_000_000, 2)).unwrap();
+        let batches = plan(&manifests, &config(1_000_000, 2));
         assert_eq!(layout(&batches), vec![
             expect(0, "(-inf,6)", &["a", "b"]),
             expect(0, "[6,+inf)", &["c", "d"]),
@@ -815,14 +912,14 @@ mod tests {
     }
 
     #[test]
-    fn plan_falls_back_to_a_global_rewrite_past_the_read_amplification_limit() {
+    fn plan_merges_batches_past_the_read_amplification_limit() {
         // Every manifest spans five values, so batches reread the ones straddling in.
         let mut manifests: Vec<ManifestFile> =
             (1..=8).map(|i| span(&format!("m{i}"), i, i + 4)).collect();
         // Attached to a batch but never read, so it doesn't count.
         manifests.push(no_live("empty"));
         let mut config = config(1_000_000, 2);
-        let batches = plan(&manifests, &config).unwrap();
+        let batches = plan(&manifests, &config);
         assert_eq!(layout(&batches), vec![
             expect(0, "(-inf,2)", &["m1", "empty"]),
             expect(0, "[2,3)", &["m1", "m2"]),
@@ -833,18 +930,52 @@ mod tests {
         ]);
 
         // 22 reads of 8 live manifests.
-        let split = plan_batches(&manifests, &int_field(), 1, &config).unwrap();
+        let split = plan_batches(&manifests, &int_field(), 1, &config);
         assert_eq!(split.read_amplification, Some(2.75));
+        assert!(!split.merged);
         config.max_read_amplification = Some(2.75);
-        assert_eq!(plan(&manifests, &config).map(|b| b.len()), Ok(6));
+        let split = plan_batches(&manifests, &int_field(), 1, &config);
+        assert_eq!((split.batches.len(), split.merged), (6, false));
+
+        // Just under it, the targets double until the batches reread little enough.
         config.max_read_amplification = Some(2.7);
-        assert_eq!(
-            plan(&manifests, &config).map(|b| b.len()),
-            Err(Fallback::ReadAmplificationTooHigh {
-                ratio: 2.75,
-                max: 2.7
-            })
-        );
+        let split = plan_batches(&manifests, &int_field(), 1, &config);
+        assert_coverage(&split.batches);
+        assert!(split.merged);
+        assert_eq!(layout(&split.batches), vec![
+            expect(0, "(-inf,3)", &["m1", "m2", "empty"]),
+            expect(0, "[3,7)", &["m1", "m2", "m3", "m4", "m5", "m6"]),
+            expect(0, "[7,+inf)", &["m3", "m4", "m5", "m6", "m7", "m8"]),
+        ]);
+        assert_eq!(split.read_amplification, Some(1.75));
+
+        // No cut avoids rereading.
+        config.max_read_amplification = Some(1.0);
+        let split = plan_batches(&manifests, &int_field(), 1, &config);
+        assert_coverage(&split.batches);
+        assert!(split.merged);
+        assert_eq!(layout(&split.batches), vec![expect(0, "(-inf,+inf)", &[
+            "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "empty"
+        ])]);
+        assert_eq!(split.read_amplification, Some(1.0));
+
+        // Values and nulls both read a manifest without bounds, whatever the targets, so
+        // the spec becomes one batch.
+        let manifests = [span("a", 1, 5), manifest("wide", None)];
+        config.max_read_amplification = None;
+        let split = plan_batches(&manifests, &int_field(), 1, &config);
+        assert_eq!(layout(&split.batches), vec![
+            expect(0, "(-inf,+inf)", &["a", "wide"]),
+            expect(0, "nulls", &["wide"]),
+        ]);
+        assert_eq!((split.read_amplification, split.merged), (Some(1.5), false));
+        config.max_read_amplification = Some(1.4);
+        let split = plan_batches(&manifests, &int_field(), 1, &config);
+        assert_coverage(&split.batches);
+        assert_eq!(layout(&split.batches), vec![expect(0, "all", &[
+            "a", "wide"
+        ])]);
+        assert_eq!((split.read_amplification, split.merged), (Some(1.0), true));
     }
 
     #[test]
@@ -856,7 +987,7 @@ mod tests {
             // Overlaps no dirty manifest on values or nulls.
             key("clean", 30, 2),
         ];
-        let batches = plan(&manifests, &roomy()).unwrap();
+        let batches = plan(&manifests, &roomy());
         assert_eq!(layout(&batches), vec![
             expect(0, "(-inf,+inf)", &["values-and-nulls", "mixed"]),
             expect(0, "nulls", &["values-and-nulls", "all-null"]),
@@ -873,7 +1004,7 @@ mod tests {
             },
             key("clean", 3, 3),
         ];
-        let batches = plan(&manifests, &roomy()).unwrap();
+        let batches = plan(&manifests, &roomy());
         assert_eq!(
             layout(&batches),
             vec![expect(0, "nulls", &["null-1", "null-2"])],
@@ -888,7 +1019,7 @@ mod tests {
             manifest("no-summary", None),
             span("b", 10, 12),
         ];
-        let batches = plan(&manifests, &config(1_000_000, 1)).unwrap();
+        let batches = plan(&manifests, &config(1_000_000, 1));
         assert_eq!(
             layout(&batches),
             vec![
@@ -915,7 +1046,7 @@ mod tests {
             ),
             key("k", 7, 3),
         ];
-        let batches = plan(&manifests, &roomy()).unwrap();
+        let batches = plan(&manifests, &roomy());
         assert_eq!(layout(&batches), vec![
             expect(0, "(-inf,+inf)", &["nan", "garbage", "k"]),
             expect(0, "nulls", &["nan", "garbage"]),
@@ -943,9 +1074,7 @@ mod tests {
             // Same value under another spec is another key, so it stays clean.
             in_spec(0, key("clean", 4, 3), 3),
         ];
-        let batches = plan_batches(&manifests, &first_fields, 1, &roomy())
-            .unwrap()
-            .batches;
+        let batches = plan_batches(&manifests, &first_fields, 1, &roomy()).batches;
         assert_coverage(&batches);
         assert_eq!(layout(&batches), vec![
             expect(0, "(-inf,+inf)", &["typed"]),
@@ -955,7 +1084,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_is_unsplittable_when_the_table_cannot_be_split() {
+    fn plan_rewrites_a_spec_that_cannot_be_cut_in_one_batch() {
         let dup = |path: &str, snapshot: i64| ManifestFile {
             added_snapshot_id: snapshot,
             ..manifest(path, Some(vec![]))
@@ -964,41 +1093,48 @@ mod tests {
             content: ManifestContentType::Deletes,
             ..span("delete", 1, 9)
         };
-        let cases: Vec<(&str, Vec<ManifestFile>, FirstField)> = vec![
+        let cases: Vec<(&str, Vec<ManifestFile>, FirstField, Layout)> = vec![
             (
                 "unpartitioned",
                 vec![dup("a", 1), dup("b", 2)],
                 FirstField::Unpartitioned,
+                vec![expect(0, "all", &["a", "b"])],
             ),
             (
                 "one value",
                 vec![key("a", 4, 1), key("b", 4, 2), key("c", 4, 3)],
                 FirstField::Typed(PrimitiveType::Int),
+                vec![expect(0, "(-inf,+inf)", &["a", "b", "c"])],
             ),
             (
                 "one manifest with one value",
                 vec![span("a", 4, 4)],
                 FirstField::Typed(PrimitiveType::Int),
+                Layout::new(),
             ),
             (
                 "one wide manifest",
                 vec![manifest("a", None)],
                 FirstField::Typed(PrimitiveType::Int),
+                vec![expect(0, "all", &["a"])],
             ),
             (
                 "no manifests",
                 vec![],
                 FirstField::Typed(PrimitiveType::Int),
+                Layout::new(),
             ),
             (
                 "only delete and empty manifests",
                 vec![delete, no_live("empty")],
                 FirstField::Typed(PrimitiveType::Int),
+                Layout::new(),
             ),
             (
                 "first field always null, in one manifest",
                 vec![manifest("a", Some(vec![null_summary()]))],
                 FirstField::Typed(PrimitiveType::Int),
+                Layout::new(),
             ),
             (
                 "first field always null, across snapshots",
@@ -1013,58 +1149,46 @@ mod tests {
                     },
                 ],
                 FirstField::Typed(PrimitiveType::Int),
+                vec![expect(0, "nulls", &["a", "b"])],
             ),
         ];
-        for (name, manifests, first_field) in cases {
+        for (name, manifests, first_field, expected) in cases {
             let first_fields = HashMap::from([(0, first_field)]);
-            assert_eq!(
-                plan_batches(&manifests, &first_fields, 1, &roomy()).map(|s| s.batches.len()),
-                unsplittable(UnsplittableReason::SingleFirstFieldValue),
-                "{name}"
-            );
+            let split = plan_batches(&manifests, &first_fields, 1, &config(1, 1));
+            assert_coverage(&split.batches);
+            assert_eq!(layout(&split.batches), expected, "{name}");
+            assert!(!split.merged, "{name}");
+            assert_eq!(split.unresolvable_specs, Vec::<i32>::new(), "{name}");
         }
+    }
 
-        let splittable = [span("a", 1, 3), span("b", 4, 6)];
-        assert_eq!(
-            plan_batches(&splittable, &int_field(), 0, &roomy()).map(|s| s.batches.len()),
-            unsplittable(UnsplittableReason::NoClusterKey),
-            "no key to cluster by"
-        );
-
-        // A clean manifest without a count blocks the plan too, and a delete manifest
-        // without one doesn't.
+    #[test]
+    fn plan_weighs_a_manifest_without_file_counts_as_empty() {
         let unknown_existing = ManifestFile {
             existing_files_count: None,
-            ..span("unknown-existing", 7, 7)
+            ..span("unknown-existing", 7, 9)
         };
         let delete_without_count = ManifestFile {
             content: ManifestContentType::Deletes,
             added_files_count: None,
             ..span("delete", 1, 9)
         };
-        for (name, unknown) in [
-            ("unknown added count", weighted(span("unknown", 3, 4), None)),
-            ("unknown existing count", unknown_existing),
-        ] {
-            let mut manifests = splittable.to_vec();
-            manifests.push(unknown);
-            assert_eq!(
-                plan_batches(&manifests, &int_field(), 1, &roomy()).map(|s| s.batches.len()),
-                unsplittable(UnsplittableReason::MissingFileCounts),
-                "{name}"
-            );
-        }
-        let mut manifests = splittable.to_vec();
-        manifests.push(delete_without_count);
-        assert_eq!(
-            plan_batches(&manifests, &int_field(), 1, &roomy()).map(|s| s.batches.len()),
-            Ok(1),
-            "delete manifest without a count"
-        );
+        let manifests = [
+            span("a", 1, 3),
+            weighted(span("unknown-added", 3, 4), None),
+            unknown_existing,
+            delete_without_count,
+        ];
+        let batches = plan(&manifests, &roomy());
+        assert_eq!(layout(&batches), vec![expect(0, "(-inf,+inf)", &[
+            "a",
+            "unknown-added",
+            "unknown-existing"
+        ])]);
     }
 
     #[test]
-    fn plan_is_unsplittable_when_a_spec_to_rewrite_has_an_unresolvable_first_field() {
+    fn plan_keeps_the_manifests_of_a_spec_with_an_unresolvable_first_field() {
         let in_spec = |spec_id: i32, mut m: ManifestFile, snapshot: i64| {
             m.partition_spec_id = spec_id;
             m.added_snapshot_id = snapshot;
@@ -1075,33 +1199,38 @@ mod tests {
             (1, FirstField::Unknown),
         ]);
         let split_spec_0 = [span("a", 1, 3), span("b", 4, 6)];
+        let spec_0 = vec![expect(0, "(-inf,+inf)", &["a", "b"])];
 
-        // Spec 1's writers can't be created, so its batch would always fail.
+        // Spec 1's writers can't be created, so only spec 0 is rewritten.
         let mut manifests = split_spec_0.to_vec();
         manifests.push(in_spec(1, span("c", 1, 5), 1));
-        assert_eq!(
-            plan_batches(&manifests, &first_fields, 1, &roomy()).map(|s| s.batches.len()),
-            unsplittable(UnsplittableReason::UnresolvableFirstField),
-            "unresolvable spec with a mixed manifest"
-        );
-        // A spec that has nothing to rewrite doesn't matter.
+        let split = plan_batches(&manifests, &first_fields, 1, &roomy());
+        assert_eq!(layout(&split.batches), spec_0);
+        assert_eq!(split.unresolvable_specs, vec![1]);
+        assert_eq!(split.read_amplification, Some(1.0));
+
+        // A spec that has nothing to rewrite isn't reported.
         let mut manifests = split_spec_0.to_vec();
         manifests.push(in_spec(1, key("c", 1, 1), 1));
         manifests.push(in_spec(1, key("d", 2, 2), 2));
-        let batches = plan_batches(&manifests, &first_fields, 1, &roomy())
-            .unwrap()
-            .batches;
-        assert_eq!(layout(&batches), vec![expect(0, "(-inf,+inf)", &[
-            "a", "b"
-        ])]);
+        let split = plan_batches(&manifests, &first_fields, 1, &roomy());
+        assert_eq!(layout(&split.batches), spec_0);
+        assert_eq!(split.unresolvable_specs, Vec::<i32>::new());
+
         // A spec the table doesn't have is as unresolvable.
         let mut manifests = split_spec_0.to_vec();
         manifests.push(in_spec(9, span("c", 1, 5), 1));
-        assert_eq!(
-            plan_batches(&manifests, &first_fields, 1, &roomy()).map(|s| s.batches.len()),
-            unsplittable(UnsplittableReason::UnresolvableFirstField),
-            "unknown spec"
-        );
+        manifests.push(in_spec(1, span("d", 1, 5), 1));
+        let split = plan_batches(&manifests, &first_fields, 1, &roomy());
+        assert_eq!(layout(&split.batches), spec_0);
+        assert_eq!(split.unresolvable_specs, vec![1, 9]);
+
+        // With nothing else to rewrite, the plan is empty.
+        let manifests = [in_spec(1, span("c", 1, 5), 1)];
+        let split = plan_batches(&manifests, &first_fields, 1, &roomy());
+        assert_eq!(layout(&split.batches), Layout::new());
+        assert_eq!(split.unresolvable_specs, vec![1]);
+        assert_eq!(split.read_amplification, None);
     }
 
     #[test]
@@ -1114,7 +1243,7 @@ mod tests {
             state ^= state << 17;
             state % bound
         };
-        let mut planned = 0;
+        let mut merged = 0;
         for round in 0..300 {
             let manifests: Vec<ManifestFile> = (0..next(25) + 2)
                 .map(|i| {
@@ -1132,12 +1261,26 @@ mod tests {
                     weighted(m, Some(next(40) as u32))
                 })
                 .collect();
-            let config = config(next(200) + 1, next(6) as usize + 1);
-            if plan(&manifests, &config).is_ok() {
-                planned += 1;
+            let mut config = config(next(200) + 1, next(6) as usize + 1);
+            let unlimited = plan(&manifests, &config);
+
+            let max = 1.0 + next(4) as f64 / 2.0;
+            config.max_read_amplification = Some(max);
+            let split = plan_batches(&manifests, &int_field(), 1, &config);
+            assert_coverage(&split.batches);
+            assert!(
+                split.read_amplification.is_none_or(|ratio| ratio <= max),
+                "round {round}: {:?} over {max}",
+                split.read_amplification
+            );
+            if split.merged {
+                merged += 1;
+                assert!(split.batches.len() < unlimited.len(), "round {round}");
+            } else {
+                assert_eq!(layout(&split.batches), layout(&unlimited), "round {round}");
             }
         }
-        assert_eq!(planned, 300, "generated tables always have several values");
+        assert!(merged > 50, "{merged} plans merged");
     }
 
     /// The first-field summary a writer produces for `entries`: bounds over the non-null
@@ -1310,9 +1453,7 @@ mod tests {
                 })
                 .collect();
             let first_fields = HashMap::from([(0, FirstField::Typed(ty))]);
-            let batches = plan_batches(&manifests, &first_fields, 1, &config(1_000_000, 1))
-                .unwrap_or_else(|fallback| panic!("{name}: {fallback:?}"))
-                .batches;
+            let batches = plan_batches(&manifests, &first_fields, 1, &config(1_000_000, 1)).batches;
             assert_eq!(batches.len(), expected_batches, "{name}");
 
             let partition_of = |entry: &Option<Datum>| {
@@ -1363,9 +1504,7 @@ mod tests {
         .collect();
         let first_fields = HashMap::from([(0, FirstField::Typed(PrimitiveType::Float))]);
 
-        let batches = plan_batches(&manifests, &first_fields, 1, &config(1_000_000, 1))
-            .unwrap()
-            .batches;
+        let batches = plan_batches(&manifests, &first_fields, 1, &config(1_000_000, 1)).batches;
         let inputs: Vec<Vec<&str>> = batches
             .iter()
             .map(|b| {
@@ -1390,7 +1529,7 @@ mod tests {
     #[test]
     fn plan_has_no_batches_when_nothing_needs_rewriting() {
         let manifests = [key("a", 1, 1), key("b", 2, 2)];
-        let batches = plan(&manifests, &roomy()).unwrap();
+        let batches = plan(&manifests, &roomy());
         assert_eq!(layout(&batches), Layout::new());
     }
 
@@ -1409,17 +1548,13 @@ mod tests {
         mixed_second.manifest_path = "mixed-second".to_owned();
         let manifests = [mixed_second, key("other", 7, 2)];
 
-        let batches = plan_batches(&manifests, &int_field(), 1, &roomy())
-            .unwrap()
-            .batches;
+        let batches = plan_batches(&manifests, &int_field(), 1, &roomy()).batches;
         assert_eq!(
             layout(&batches),
             Layout::new(),
             "the second field's mix is ignored when clustering by the first"
         );
-        let batches = plan_batches(&manifests, &int_field(), 2, &roomy())
-            .unwrap()
-            .batches;
+        let batches = plan_batches(&manifests, &int_field(), 2, &roomy()).batches;
         assert_eq!(layout(&batches), vec![expect(0, "(-inf,+inf)", &[
             "mixed-second"
         ])]);
@@ -1481,7 +1616,7 @@ mod tests {
             ),
         ];
         for (name, manifests, config, expected) in cases {
-            let batches = plan(&manifests, &config).unwrap();
+            let batches = plan(&manifests, &config);
             assert_eq!(layout(&batches), expected, "{name}");
         }
     }
@@ -1509,7 +1644,7 @@ mod tests {
             in_spec(6, no_live("spec-6-empty")),
             delete,
         ];
-        let batches = plan(&manifests, &config(1_000_000, 1)).unwrap();
+        let batches = plan(&manifests, &config(1_000_000, 1));
         // Each goes to the batch of its spec with the fewest inputs, the first on ties.
         assert_eq!(layout(&batches), vec![
             expect(0, "(-inf,3)", &["a", "empty-1", "empty-3"]),
@@ -1524,10 +1659,7 @@ mod tests {
             in_spec(5, span("spec-5-clean", 7, 7)),
             in_spec(5, no_live("spec-5-empty")),
         ];
-        assert_eq!(
-            layout(&plan(&clean, &config(1_000_000, 1)).unwrap()),
-            vec![]
-        );
+        assert_eq!(layout(&plan(&clean, &config(1_000_000, 1))), vec![]);
     }
 
     #[test]

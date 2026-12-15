@@ -11,11 +11,11 @@
 //!    field. Each batch is planned around [`BatchedRewriteManifestsConfig`]'s targets for
 //!    manifests and entries, which are not hard caps: manifests straddling a cut, with
 //!    unusable bounds or without live entries are added on top, and a manifest over a
-//!    target, or a run of identical lower bounds, forms a batch of its own. It returns
-//!    [`PlanOutcome::Unsplittable`] if the table can't be split or batched safely (see
-//!    [`UnsplittableReason`]), and [`PlanOutcome::ReadAmplificationTooHigh`] if the
-//!    batches would read too many manifests; in both cases the caller should use a global
-//!    rewrite.
+//!    target, or a run of identical lower bounds, forms a batch of its own. Every table
+//!    with a snapshot gets a plan: manifests that can't be cut apart are rewritten in one
+//!    batch, and batches that would read too many manifests are merged. It returns
+//!    [`PlanOutcome::Skipped`] only if the branch has no snapshot or the table is
+//!    encrypted (see [`SkipReason`]).
 //! 2. [`rewrite_manifest_batch`] writes the new manifests of one batch. The caller owns
 //!    concurrency: plans, batches and results are owned and `Send`, so each batch can run
 //!    on a spawned task.
@@ -52,7 +52,7 @@ pub use planner::plan_manifest_batches;
 pub use rewrite::{rewrite_manifest_batch, rewrite_manifest_batch_sharing_loads};
 pub use types::{
     BatchOutcome, BatchedRewriteManifestsConfig, CommittedManifestRewrite, FirstFieldRange,
-    ManifestBatch, ManifestRewritePlan, PlanOutcome, RewrittenManifestBatch, UnsplittableReason,
+    ManifestBatch, ManifestRewritePlan, PlanOutcome, RewrittenManifestBatch, SkipReason,
 };
 
 /// Checks whether rewriting the data manifests of `branch` would change their clustering.
@@ -160,6 +160,7 @@ async fn needs_rewrite(
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::sync::Arc;
 
@@ -176,6 +177,7 @@ mod tests {
     };
     use tempfile::TempDir;
 
+    use super::planner::with_file_counts;
     use super::*;
 
     pub(super) const LOAD_CONCURRENCY: usize = 4;
@@ -716,7 +718,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan_manifest_batches_is_unsplittable_when_a_global_rewrite_is_needed() {
+    async fn plan_manifest_batches_skips_only_a_branch_without_a_snapshot() {
         let empty = create_partitioned_env().await;
         let (_env, one_value) = table_with_snapshots(&[&[(1, "a")], &[(1, "a")]]).await;
         let (_env2, two_values) = table_with_snapshots(&[&[(1, "a")], &[(2, "a")]]).await;
@@ -730,31 +732,71 @@ mod tests {
                     .unwrap()
                 {
                     PlanOutcome::Planned(plan) => Ok(plan.batches().len()),
-                    PlanOutcome::Unsplittable(reason) => Err(reason),
-                    other => panic!("{other:?}"),
+                    PlanOutcome::Skipped(reason) => Err(reason),
                 }
             }
         };
         assert_eq!(
             plan(&empty.table, MAIN_BRANCH).await,
-            Err(UnsplittableReason::NoSnapshot),
+            Err(SkipReason::NoSnapshot),
             "no snapshot"
         );
         assert_eq!(
             plan(&one_value, "missing").await,
-            Err(UnsplittableReason::NoSnapshot),
+            Err(SkipReason::NoSnapshot),
             "no such branch"
         );
-        assert_eq!(
-            plan(&one_value, MAIN_BRANCH).await,
-            Err(UnsplittableReason::SingleFirstFieldValue),
-            "one value"
-        );
+        assert_eq!(plan(&one_value, MAIN_BRANCH).await, Ok(1), "one value");
         assert_eq!(
             plan(&two_values, MAIN_BRANCH).await,
             Ok(0),
             "two values, nothing to rewrite"
         );
+
+        let err = plan_manifest_batches(&one_value, MAIN_BRANCH, 0, &batch_config(100))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid configuration: clustered_fields must be at least 1"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_file_counts_counts_the_entries_of_manifests_the_list_has_no_counts_for() {
+        let (env, table) = table_with_existing_and_added_entries().await;
+        let listed = data_manifests(&table).await;
+        assert!(listed.iter().any(|m| m.existing_files_count != Some(0)));
+
+        let (counted, loaded) = with_file_counts(&table, &listed, 2).await.unwrap();
+        assert_eq!(loaded, 0);
+        assert!(matches!(counted, Cow::Borrowed(_)));
+
+        let mut uncounted = listed.clone();
+        uncounted[0].added_files_count = None;
+        uncounted[0].deleted_files_count = None;
+        for manifest in &mut uncounted[1..] {
+            manifest.existing_files_count = None;
+        }
+        let (counted, loaded) = with_file_counts(&table, &uncounted, 2).await.unwrap();
+        assert_eq!(loaded, listed.len());
+        assert_eq!(counted.as_ref(), listed.as_slice());
+
+        // A delete manifest is never loaded, and a manifest that can't be read is an error.
+        let mut delete = listed[0].clone();
+        delete.content = ManifestContentType::Deletes;
+        delete.manifest_path = "missing-delete".to_owned();
+        delete.added_files_count = None;
+        let (counted, loaded) = with_file_counts(&table, std::slice::from_ref(&delete), 2)
+            .await
+            .unwrap();
+        assert_eq!((counted.as_ref(), loaded), ([delete.clone()].as_slice(), 0));
+        delete.content = ManifestContentType::Data;
+        assert!(matches!(
+            with_file_counts(&table, &[delete], 2).await,
+            Err(CompactionError::Iceberg(_))
+        ));
+        drop(env);
     }
 
     #[tokio::test]
@@ -789,7 +831,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn encrypted_tables_are_planned_as_global_and_not_rewritten_in_batches() {
+    async fn encrypted_tables_are_skipped_and_not_rewritten_in_batches() {
         let (env, table) = table_with_snapshots(&[&[(1, "a"), (2, "a")], &[(3, "a")]]).await;
         let plan = plan_of(&table, 100).await;
         assert_eq!(plan.batches().len(), 1);
@@ -807,10 +849,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(
-                planned,
-                PlanOutcome::Unsplittable(UnsplittableReason::Encrypted)
-            ),
+            matches!(planned, PlanOutcome::Skipped(SkipReason::Encrypted)),
             "{planned:?}"
         );
 

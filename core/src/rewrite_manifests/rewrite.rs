@@ -61,7 +61,7 @@ use crate::{CompactionError, Result};
 /// Encrypted tables are not supported: the manifests would be written in plaintext. A
 /// table counts as encrypted if it has the `encryption.key-id` property, an encryption
 /// manager, or an input with key metadata. [`plan_manifest_batches`](super::plan_manifest_batches)
-/// returns [`PlanOutcome::Unsplittable`](super::PlanOutcome::Unsplittable) for such tables.
+/// returns [`PlanOutcome::Skipped`](super::PlanOutcome::Skipped) for such tables.
 ///
 /// # Errors
 ///

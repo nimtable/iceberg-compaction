@@ -165,11 +165,20 @@ pub(super) struct ValueExtent {
     pub(super) weight: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Limits {
     /// A range is cut before its weight reaches this.
     pub(super) target_entries: u64,
     pub(super) max_manifests: usize,
+}
+
+impl Limits {
+    pub(super) fn doubled(self) -> Self {
+        Self {
+            target_entries: self.target_entries.saturating_mul(2),
+            max_manifests: self.max_manifests.saturating_mul(2),
+        }
+    }
 }
 
 /// Picks the values at which to cut the value line into ranges, ascending.
