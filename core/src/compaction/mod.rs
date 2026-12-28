@@ -1255,7 +1255,9 @@ impl CommitManager {
 /// These keys are auto-computed by iceberg-rust during snapshot production and must
 /// NOT be copied from the previous snapshot — doing so would overwrite the correctly
 /// recalculated values. Only properties whose keys are *not* in this list (and don't
-/// start with `"partitions."`) are considered custom metadata that must be preserved.
+/// start with `"partitions."` or `"flink."`) are considered custom metadata that must
+/// be preserved. Flink committer keys are excluded so compaction replace snapshots
+/// never advertise a stale `flink.max-committed-checkpoint-id` to recovering sinks.
 const KNOWN_SNAPSHOT_SUMMARY_KEYS: &[&str] = &[
     "added-data-files",
     "added-delete-files",
@@ -1289,7 +1291,14 @@ fn custom_snapshot_properties(snapshot: &Snapshot) -> HashMap<String, String> {
         .additional_properties
         .iter()
         .filter(|(k, _)| {
-            !KNOWN_SNAPSHOT_SUMMARY_KEYS.contains(&k.as_str()) && !k.starts_with("partitions.")
+            // Do not copy Flink committer watermarks onto compaction (replace) snapshots.
+            // Flink's DynamicCommitter walks ancestry and stops at the first matching
+            // (job-id, operator-id); a stale flink.max-committed-checkpoint-id on the
+            // head can make a recovering sink think later checkpoints were never
+            // committed. Untagged replace snapshots are skipped cleanly.
+            !KNOWN_SNAPSHOT_SUMMARY_KEYS.contains(&k.as_str())
+                && !k.starts_with("partitions.")
+                && !k.starts_with("flink.")
         })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
@@ -2974,6 +2983,13 @@ mod tests {
 
         all_properties.insert("pipeline-id".to_owned(), "pipe-42".to_owned());
         all_properties.insert("bobsled.source-table".to_owned(), "events_raw".to_owned());
+        // Flink committer watermarks must never be copied onto replace snapshots.
+        all_properties.insert("flink.job-id".to_owned(), "job-1".to_owned());
+        all_properties.insert("flink.operator-id".to_owned(), "op-1".to_owned());
+        all_properties.insert(
+            "flink.max-committed-checkpoint-id".to_owned(),
+            "50".to_owned(),
+        );
 
         let summary = Summary {
             operation: Operation::Append,
@@ -2991,10 +3007,22 @@ mod tests {
 
         let custom = custom_snapshot_properties(&snapshot);
 
-        // Only custom keys should remain
+        // Only non-Flink custom keys should remain
         assert_eq!(custom.len(), 2);
         assert_eq!(custom.get("pipeline-id").unwrap(), "pipe-42");
         assert_eq!(custom.get("bobsled.source-table").unwrap(), "events_raw");
+        assert!(
+            !custom.contains_key("flink.job-id"),
+            "flink.job-id must be filtered out"
+        );
+        assert!(
+            !custom.contains_key("flink.operator-id"),
+            "flink.operator-id must be filtered out"
+        );
+        assert!(
+            !custom.contains_key("flink.max-committed-checkpoint-id"),
+            "flink.max-committed-checkpoint-id must be filtered out"
+        );
 
         // Known keys must NOT be present
         for key in KNOWN_SNAPSHOT_SUMMARY_KEYS {
