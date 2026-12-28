@@ -594,8 +594,8 @@ pub struct CompactionExecutionConfig {
     pub spill_compression: SpillCompression,
 
     /// Upper bound (in bytes) on total spill-file disk usage, shared by every
-    /// plan on this executor. Exceeding it fails the plan with `DataFusion`
-    /// `ResourcesExhausted` instead of filling the disk.
+    /// plan on this executor. Exceeding it fails the plan with a
+    /// `DataFusion` I/O error instead of filling the disk.
     ///
     /// Only takes effect together with `max_memory_bytes`; ignored otherwise.
     /// `None` (default) uses `DataFusion`'s default (100 GB).
