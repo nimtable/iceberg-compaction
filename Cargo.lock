@@ -2513,7 +2513,7 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.10.0"
-source = "git+https://github.com/risingwavelabs/iceberg-rust.git?rev=4e389b1f8c794835128a1b0e588f5451ae7d0008#4e389b1f8c794835128a1b0e588f5451ae7d0008"
+source = "git+https://github.com/vovacf201/iceberg-rust.git?rev=ab8d94efa9a78bd5c68a0960ae06e1eb5dce5029#ab8d94efa9a78bd5c68a0960ae06e1eb5dce5029"
 dependencies = [
  "anyhow",
  "apache-avro",
@@ -2571,7 +2571,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-rest"
 version = "0.10.0"
-source = "git+https://github.com/risingwavelabs/iceberg-rust.git?rev=4e389b1f8c794835128a1b0e588f5451ae7d0008#4e389b1f8c794835128a1b0e588f5451ae7d0008"
+source = "git+https://github.com/vovacf201/iceberg-rust.git?rev=ab8d94efa9a78bd5c68a0960ae06e1eb5dce5029#ab8d94efa9a78bd5c68a0960ae06e1eb5dce5029"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2657,7 +2657,7 @@ dependencies = [
 [[package]]
 name = "iceberg-datafusion"
 version = "0.10.0"
-source = "git+https://github.com/risingwavelabs/iceberg-rust.git?rev=4e389b1f8c794835128a1b0e588f5451ae7d0008#4e389b1f8c794835128a1b0e588f5451ae7d0008"
+source = "git+https://github.com/vovacf201/iceberg-rust.git?rev=ab8d94efa9a78bd5c68a0960ae06e1eb5dce5029#ab8d94efa9a78bd5c68a0960ae06e1eb5dce5029"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2673,7 +2673,7 @@ dependencies = [
 [[package]]
 name = "iceberg-storage-opendal"
 version = "0.10.0"
-source = "git+https://github.com/risingwavelabs/iceberg-rust.git?rev=4e389b1f8c794835128a1b0e588f5451ae7d0008#4e389b1f8c794835128a1b0e588f5451ae7d0008"
+source = "git+https://github.com/vovacf201/iceberg-rust.git?rev=ab8d94efa9a78bd5c68a0960ae06e1eb5dce5029#ab8d94efa9a78bd5c68a0960ae06e1eb5dce5029"
 dependencies = [
  "anyhow",
  "async-trait",
