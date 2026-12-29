@@ -1252,22 +1252,21 @@ mod tests {
         );
     }
 
-    /// Exceeding `max_disk_spill_bytes` fails the sort with a typed
-    /// `ResourcesExhausted` error instead of filling the disk.
+    /// Exceeding `max_disk_spill_bytes` fails the sort instead of filling the
+    /// disk. `DataFusion` reports the cap as an I/O error from the spill writer,
+    /// so only the message identifies it.
     #[tokio::test]
-    async fn test_disk_spill_cap_returns_resources_exhausted() {
+    async fn test_disk_spill_cap_fails_sort() {
         let runtime_env = build_spilling_runtime_env(4 * 1024 * 1024, None, Some(1024)).unwrap();
         let err = run_large_sort(SessionConfig::new(), runtime_env)
             .await
             .unwrap_err();
 
-        match err.find_root() {
-            DataFusionError::ResourcesExhausted(msg) => assert!(
-                msg.contains("used disk space during the spilling process"),
-                "unexpected ResourcesExhausted message: {msg}"
-            ),
-            other => panic!("expected ResourcesExhausted, got {other:?}"),
-        }
+        assert!(
+            err.to_string()
+                .contains("used disk space during the spilling process"),
+            "unexpected error: {err:?}"
+        );
     }
 
     const LARGE_SORT_ROWS: i32 = 4_000_000;

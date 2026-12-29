@@ -14,21 +14,21 @@ async-trait = "0.1.89"
 
 # Data processing and storage
 ctor = "0.2.8"
-datafusion = "54.1"
+datafusion = "55.3"
 
 # Local workspace members
 futures = "0.3.17"
 # branch dev_rebase_main_20260807
-iceberg = { git = "https://github.com/risingwavelabs/iceberg-rust.git", rev = "4e389b1f8c794835128a1b0e588f5451ae7d0008", default-features = false }
-iceberg-catalog-memory = { git = "https://github.com/risingwavelabs/iceberg-rust.git", rev = "4e389b1f8c794835128a1b0e588f5451ae7d0008" }
-iceberg-catalog-rest = { git = "https://github.com/risingwavelabs/iceberg-rust.git", rev = "4e389b1f8c794835128a1b0e588f5451ae7d0008", default-features = false }
+iceberg = { git = "https://github.com/risingwavelabs/iceberg-rust.git", rev = "f8849218535a895b0dd20a5546da19f9ffa58a8a", default-features = false }
+iceberg-catalog-memory = { git = "https://github.com/risingwavelabs/iceberg-rust.git", rev = "f8849218535a895b0dd20a5546da19f9ffa58a8a" }
+iceberg-catalog-rest = { git = "https://github.com/risingwavelabs/iceberg-rust.git", rev = "f8849218535a895b0dd20a5546da19f9ffa58a8a", default-features = false }
 iceberg-compaction-core = { path = "./core" }
-iceberg-datafusion = { git = "https://github.com/risingwavelabs/iceberg-rust.git", rev = "4e389b1f8c794835128a1b0e588f5451ae7d0008" }
-iceberg-storage-opendal = { git = "https://github.com/risingwavelabs/iceberg-rust.git", rev = "4e389b1f8c794835128a1b0e588f5451ae7d0008", features = [
+iceberg-datafusion = { git = "https://github.com/risingwavelabs/iceberg-rust.git", rev = "f8849218535a895b0dd20a5546da19f9ffa58a8a" }
+iceberg-storage-opendal = { git = "https://github.com/risingwavelabs/iceberg-rust.git", rev = "f8849218535a895b0dd20a5546da19f9ffa58a8a", features = [
     "opendal-s3",
 ] }
 
-parquet = { version = "58.4", features = ["async"] }
+parquet = { version = "59.2", features = ["async"] }
 port_scanner = "0.1.5"
 rand = "0.9.0"
 
