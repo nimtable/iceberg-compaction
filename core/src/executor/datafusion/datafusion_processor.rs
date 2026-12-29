@@ -682,7 +682,7 @@ impl<'a> SqlBuilder<'a> {
                     .iter()
                     .map(|col_name| {
                         format!(
-                            "{}.{} = {}.{}",
+                            "({}.{} IS NOT DISTINCT FROM {}.{})",
                             quoted_eq_table,
                             quote_column(col_name),
                             quoted_data_table,
@@ -1409,7 +1409,7 @@ mod tests {
         let sql = builder.build_merge_on_read_sql().unwrap();
 
         let expected_sql = format!(
-            r#"SELECT "id", "name" FROM (SELECT "id", "name", "sys_hidden_seq_num" FROM "{}" RIGHT ANTI JOIN (SELECT "id", "name", "sys_hidden_seq_num" FROM "{}") AS "{}" ON "{}"."{}" = "{}"."{}" AND "{}"."{}" < "{}"."{}") AS "final_result""#,
+            r#"SELECT "id", "name" FROM (SELECT "id", "name", "sys_hidden_seq_num" FROM "{}" RIGHT ANTI JOIN (SELECT "id", "name", "sys_hidden_seq_num" FROM "{}") AS "{}" ON ("{}"."{}" IS NOT DISTINCT FROM "{}"."{}") AND "{}"."{}" < "{}"."{}") AS "final_result""#,
             equality_delete_table_name,
             DATA_FILE_TABLE,
             DATA_FILE_TABLE,
@@ -1423,6 +1423,102 @@ mod tests {
             "sys_hidden_seq_num"
         );
         assert_eq!(sql, expected_sql);
+    }
+
+    #[tokio::test]
+    async fn test_equality_deletes_with_null_keys() {
+        use datafusion::arrow::array::Int64Array;
+
+        let ctx = SessionContext::new();
+        ctx.sql(
+            "CREATE TABLE data AS
+             SELECT * FROM (VALUES
+                 (1, 1, CAST(NULL AS BIGINT), 1),
+                 (2, 2, 7, 1),
+                 (3, 3, 7, 1),
+                 (4, 1, NULL, 2),
+                 (5, 1, NULL, 3),
+                 (6, 1, 7, 1),
+                 (7, NULL, 8, 1),
+                 (8, 4, 8, 1),
+                 (9, NULL, NULL, 1),
+                 (10, 1, 9, 1),
+                 (11, NULL, 9, 1),
+                 (12, NULL, 8, 2),
+                 (13, NULL, 8, 3)
+             ) AS t(row_id, id, group_id, sys_hidden_seq_num)",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+        ctx.sql(
+            "CREATE TABLE eq_delete AS
+             SELECT * FROM (VALUES
+                 (1, CAST(NULL AS BIGINT), 2),
+                 (2, 7, 2),
+                 (NULL, 8, 2),
+                 (NULL, NULL, 2)
+             ) AS t(id, group_id, sys_hidden_seq_num)",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+        let project_names = vec!["row_id".to_owned(), "id".to_owned(), "group_id".to_owned()];
+        for (key_columns, expected_row_ids) in [
+            (vec!["group_id"], vec![4, 5, 10, 11, 12, 13]),
+            (vec!["id", "group_id"], vec![3, 4, 5, 6, 8, 10, 11, 12, 13]),
+        ] {
+            let equality_delete_schema = Schema::builder()
+                .with_fields(key_columns.iter().enumerate().map(|(index, name)| {
+                    Arc::new(NestedField::optional(
+                        index as i32 + 1,
+                        *name,
+                        Type::Primitive(PrimitiveType::Long),
+                    ))
+                }))
+                .build()
+                .unwrap();
+            let equality_delete_metadatas = vec![EqualityDeleteMetadata::new(
+                equality_delete_schema,
+                "eq_delete".to_owned(),
+            )];
+            let sql = SqlBuilder::new(
+                &project_names,
+                None,
+                Some("data".to_owned()),
+                &equality_delete_metadatas,
+                false,
+            )
+            .build_merge_on_read_sql()
+            .unwrap();
+
+            // Match null keys, but keep unmatched keys and rows at or after the delete's sequence.
+            let batches = ctx
+                .sql(&format!("{sql} ORDER BY row_id"))
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            let row_ids: Vec<_> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            assert_eq!(row_ids, expected_row_ids, "equality keys: {key_columns:?}");
+        }
     }
 
     /// Test building SQL with equality delete files AND sequence number comparison
@@ -1454,7 +1550,7 @@ mod tests {
         let sql = builder.build_merge_on_read_sql().unwrap();
 
         let expected_sql = format!(
-            r#"SELECT "id", "name" FROM (SELECT "id", "name", "sys_hidden_seq_num" FROM "{}" RIGHT ANTI JOIN (SELECT "id", "name", "sys_hidden_seq_num" FROM "{}") AS "{}" ON "{}"."{}" = "{}"."{}" AND "{}"."{}" < "{}"."{}") AS "final_result""#,
+            r#"SELECT "id", "name" FROM (SELECT "id", "name", "sys_hidden_seq_num" FROM "{}" RIGHT ANTI JOIN (SELECT "id", "name", "sys_hidden_seq_num" FROM "{}") AS "{}" ON ("{}"."{}" IS NOT DISTINCT FROM "{}"."{}") AND "{}"."{}" < "{}"."{}") AS "final_result""#,
             equality_delete_table_name,
             DATA_FILE_TABLE,
             DATA_FILE_TABLE,
@@ -1498,7 +1594,7 @@ mod tests {
         let sql = builder.build_merge_on_read_sql().unwrap();
 
         let expected_sql = format!(
-            r#"SELECT "id", "name" FROM (SELECT "id", "name", "sys_hidden_seq_num", "sys_hidden_file_path", "sys_hidden_pos" FROM "{}" RIGHT ANTI JOIN (SELECT "id", "name", "sys_hidden_seq_num", "sys_hidden_file_path", "sys_hidden_pos" FROM "{}" RIGHT ANTI JOIN (SELECT "id", "name", "sys_hidden_seq_num", "sys_hidden_file_path", "sys_hidden_pos" FROM "{}") AS "{}" ON "{}"."{}" = "{}"."{}" AND "{}"."{}" = "{}"."{}") AS "{}" ON "{}"."{}" = "{}"."{}" AND "{}"."{}" < "{}"."{}") AS "final_result""#,
+            r#"SELECT "id", "name" FROM (SELECT "id", "name", "sys_hidden_seq_num", "sys_hidden_file_path", "sys_hidden_pos" FROM "{}" RIGHT ANTI JOIN (SELECT "id", "name", "sys_hidden_seq_num", "sys_hidden_file_path", "sys_hidden_pos" FROM "{}" RIGHT ANTI JOIN (SELECT "id", "name", "sys_hidden_seq_num", "sys_hidden_file_path", "sys_hidden_pos" FROM "{}") AS "{}" ON "{}"."{}" = "{}"."{}" AND "{}"."{}" = "{}"."{}") AS "{}" ON ("{}"."{}" IS NOT DISTINCT FROM "{}"."{}") AND "{}"."{}" < "{}"."{}") AS "final_result""#,
             equality_delete_table_name,
             POSITION_DELETE_TABLE,
             DATA_FILE_TABLE,
@@ -1568,7 +1664,7 @@ mod tests {
         let sql = builder.build_merge_on_read_sql().unwrap();
 
         let expected_sql = format!(
-            r#"SELECT "id", "name" FROM (SELECT "id", "name", "sys_hidden_seq_num" FROM "{}" RIGHT ANTI JOIN (SELECT "id", "name", "sys_hidden_seq_num" FROM "{}" RIGHT ANTI JOIN (SELECT "id", "name", "sys_hidden_seq_num" FROM "{}") AS "{}" ON "{}"."{}" = "{}"."{}" AND "{}"."{}" < "{}"."{}") AS "{}" ON "{}"."{}" = "{}"."{}" AND "{}"."{}" < "{}"."{}") AS "final_result""#,
+            r#"SELECT "id", "name" FROM (SELECT "id", "name", "sys_hidden_seq_num" FROM "{}" RIGHT ANTI JOIN (SELECT "id", "name", "sys_hidden_seq_num" FROM "{}" RIGHT ANTI JOIN (SELECT "id", "name", "sys_hidden_seq_num" FROM "{}") AS "{}" ON ("{}"."{}" IS NOT DISTINCT FROM "{}"."{}") AND "{}"."{}" < "{}"."{}") AS "{}" ON ("{}"."{}" IS NOT DISTINCT FROM "{}"."{}") AND "{}"."{}" < "{}"."{}") AS "final_result""#,
             equality_delete_table_name_2,
             equality_delete_table_name_1,
             DATA_FILE_TABLE,
@@ -1771,7 +1867,7 @@ mod tests {
 
         let sql = builder.build_merge_on_read_sql().unwrap();
 
-        let expected_sql = r#"SELECT "id", "item_name", "description" FROM (SELECT "id", "item_name", "description", "sys_hidden_seq_num", "sys_hidden_file_path", "sys_hidden_pos" FROM "_equality_delete_table_0" RIGHT ANTI JOIN (SELECT "id", "item_name", "description", "sys_hidden_seq_num", "sys_hidden_file_path", "sys_hidden_pos" FROM "_position_delete_table" RIGHT ANTI JOIN (SELECT "id", "item_name", "description", "sys_hidden_seq_num", "sys_hidden_file_path", "sys_hidden_pos" FROM "_data_file_table") AS "_data_file_table" ON "_data_file_table"."sys_hidden_file_path" = "_position_delete_table"."sys_hidden_file_path" AND "_data_file_table"."sys_hidden_pos" = "_position_delete_table"."sys_hidden_pos") AS "_data_file_table" ON "_equality_delete_table_0"."id" = "_data_file_table"."id" AND "_data_file_table"."sys_hidden_seq_num" < "_equality_delete_table_0"."sys_hidden_seq_num") AS "final_result""#;
+        let expected_sql = r#"SELECT "id", "item_name", "description" FROM (SELECT "id", "item_name", "description", "sys_hidden_seq_num", "sys_hidden_file_path", "sys_hidden_pos" FROM "_equality_delete_table_0" RIGHT ANTI JOIN (SELECT "id", "item_name", "description", "sys_hidden_seq_num", "sys_hidden_file_path", "sys_hidden_pos" FROM "_position_delete_table" RIGHT ANTI JOIN (SELECT "id", "item_name", "description", "sys_hidden_seq_num", "sys_hidden_file_path", "sys_hidden_pos" FROM "_data_file_table") AS "_data_file_table" ON "_data_file_table"."sys_hidden_file_path" = "_position_delete_table"."sys_hidden_file_path" AND "_data_file_table"."sys_hidden_pos" = "_position_delete_table"."sys_hidden_pos") AS "_data_file_table" ON ("_equality_delete_table_0"."id" IS NOT DISTINCT FROM "_data_file_table"."id") AND "_data_file_table"."sys_hidden_seq_num" < "_equality_delete_table_0"."sys_hidden_seq_num") AS "final_result""#;
         assert_eq!(sql, expected_sql);
     }
 
@@ -1817,7 +1913,7 @@ mod tests {
 
         let sql = builder.build_merge_on_read_sql().unwrap();
 
-        let expected_sql = r#"SELECT "id", "name" FROM (SELECT "id", "name", "sys_hidden_seq_num" FROM "_equality_delete_table_0" RIGHT ANTI JOIN (SELECT "id", "name", "sys_hidden_seq_num" FROM "_data_file_table") AS "_data_file_table" ON "_equality_delete_table_0"."id" = "_data_file_table"."id" AND "_data_file_table"."sys_hidden_seq_num" < "_equality_delete_table_0"."sys_hidden_seq_num") AS "final_result""#;
+        let expected_sql = r#"SELECT "id", "name" FROM (SELECT "id", "name", "sys_hidden_seq_num" FROM "_equality_delete_table_0" RIGHT ANTI JOIN (SELECT "id", "name", "sys_hidden_seq_num" FROM "_data_file_table") AS "_data_file_table" ON ("_equality_delete_table_0"."id" IS NOT DISTINCT FROM "_data_file_table"."id") AND "_data_file_table"."sys_hidden_seq_num" < "_equality_delete_table_0"."sys_hidden_seq_num") AS "final_result""#;
         assert_eq!(sql, expected_sql);
     }
 
@@ -2251,7 +2347,10 @@ mod tests {
 
         // Should contain quoted keyword columns and proper join conditions
         assert!(sql_with_eq.contains(r#"SELECT "from", "select", "where" FROM"#));
-        assert!(sql_with_eq.contains(r#""eq_delete_table"."from" = "data_table"."from""#));
+        assert!(
+            sql_with_eq
+                .contains(r#"("eq_delete_table"."from" IS NOT DISTINCT FROM "data_table"."from")"#)
+        );
     }
 
     #[test]
