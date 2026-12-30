@@ -90,6 +90,7 @@ pub struct CompactionBuilder {
     registry: Option<BoxedRegistry>,
     commit_retry_config: Option<CommitManagerRetryConfig>,
     to_branch: Option<Cow<'static, str>>,
+    snapshot_properties: Option<HashMap<String, String>>,
 }
 
 impl CompactionBuilder {
@@ -105,6 +106,7 @@ impl CompactionBuilder {
             registry: None,
             commit_retry_config: None,
             to_branch: None,
+            snapshot_properties: None,
         }
     }
 
@@ -144,6 +146,18 @@ impl CompactionBuilder {
         self
     }
 
+    /// Sets custom snapshot properties stamped onto snapshots produced by compaction
+    /// commits.
+    ///
+    /// These are merged over `CompactionExecutionConfig::snapshot_properties` (builder
+    /// values win on key conflicts) and over the custom properties inherited from the
+    /// parent snapshot. Standard summary keys are ignored; see
+    /// `CompactionExecutionConfig::snapshot_properties`.
+    pub fn with_snapshot_properties(mut self, properties: HashMap<String, String>) -> Self {
+        self.snapshot_properties = Some(properties);
+        self
+    }
+
     /// Builds the `Compaction` instance with configured values.
     pub fn build(self) -> Compaction {
         let executor_type = self.executor_type.unwrap_or(ExecutorType::DataFusion);
@@ -167,6 +181,15 @@ impl CompactionBuilder {
 
         let table_ident_name = Cow::Owned(self.table_ident.name().to_owned());
 
+        let mut snapshot_properties = self
+            .config
+            .as_ref()
+            .map(|config| config.execution.snapshot_properties.clone())
+            .unwrap_or_default();
+        if let Some(properties) = self.snapshot_properties {
+            snapshot_properties.extend(properties);
+        }
+
         Compaction {
             config: self.config,
             executor,
@@ -177,6 +200,7 @@ impl CompactionBuilder {
             catalog_name,
             commit_retry_config,
             to_branch,
+            snapshot_properties,
         }
     }
 }
@@ -207,6 +231,9 @@ pub struct Compaction {
 
     pub commit_retry_config: CommitManagerRetryConfig,
     pub to_branch: Cow<'static, str>,
+    /// Custom snapshot properties stamped onto compaction commits, resolved from the
+    /// config and builder (see `CompactionBuilder::with_snapshot_properties`).
+    pub snapshot_properties: HashMap<String, String>,
 }
 
 /// Intermediate result from `rewrite_plan()` before commit.
@@ -770,6 +797,7 @@ impl Compaction {
             self.metrics.clone(),
             consistency_params,
         )
+        .with_snapshot_properties(self.snapshot_properties.clone())
     }
 }
 
@@ -887,6 +915,8 @@ pub struct CommitManager {
     metrics_recorder: CompactionMetricsRecorder,
     /// Schema ID for validation
     basic_schema_id: i32,
+    /// Custom properties stamped onto produced snapshots, minus standard summary keys
+    snapshot_properties: HashMap<String, String>,
 }
 
 /// Parameters for commit consistency validation.
@@ -925,7 +955,29 @@ impl CommitManager {
             use_starting_sequence_number: consistency_params.use_starting_sequence_number,
             metrics_recorder,
             basic_schema_id: consistency_params.basic_schema_id,
+            snapshot_properties: HashMap::new(),
         }
+    }
+
+    /// Sets custom snapshot properties stamped onto snapshots produced by this
+    /// manager's commits. See `CompactionExecutionConfig::snapshot_properties`.
+    pub fn with_snapshot_properties(mut self, properties: HashMap<String, String>) -> Self {
+        self.snapshot_properties = properties;
+        self
+    }
+
+    /// Configured snapshot properties minus the standard summary keys that snapshot
+    /// production computes (`total-records`, `added-*`, ...), which must never be
+    /// stamped over.
+    fn configured_snapshot_properties(&self) -> HashMap<String, String> {
+        self.snapshot_properties
+            .iter()
+            .filter(|(key, _)| {
+                !KNOWN_SNAPSHOT_SUMMARY_KEYS.contains(&key.as_str())
+                    && !key.starts_with("partitions.")
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
     }
 
     /// Collects added and rewritten files from rewrite results by loading snapshot.
@@ -1175,6 +1227,7 @@ impl CommitManager {
     ) -> Result<Table> {
         let data_files = added_data_files;
         let delete_files = rewritten_data_files;
+        let snapshot_properties = self.configured_snapshot_properties();
 
         let operation = || {
             let catalog = self.catalog.clone();
@@ -1184,6 +1237,7 @@ impl CommitManager {
             let use_starting_sequence_number = self.use_starting_sequence_number;
             let starting_snapshot_id = self.starting_snapshot_id;
             let metrics_recorder = self.metrics_recorder.clone();
+            let snapshot_properties = snapshot_properties.clone();
 
             async move {
                 // reload the table to get the latest state
@@ -1246,6 +1300,11 @@ impl CommitManager {
                         .set_delete_file_cleanup_min_data_sequence_number(sequence_number);
                 }
 
+                // Configured properties take precedence over the inherited parent properties.
+                if !snapshot_properties.is_empty() {
+                    rewrite_action.set_snapshot_properties(snapshot_properties);
+                }
+
                 let txn = rewrite_action.apply(txn)?;
                 match txn.commit(catalog.as_ref()).await {
                     Ok(table) => {
@@ -1301,6 +1360,7 @@ impl CommitManager {
     ) -> Result<Table> {
         let data_files = added_data_files;
         let delete_files = rewritten_data_files;
+        let snapshot_properties = self.configured_snapshot_properties();
 
         let operation = || {
             let catalog = self.catalog.clone();
@@ -1310,6 +1370,7 @@ impl CommitManager {
             let use_starting_sequence_number = self.use_starting_sequence_number;
             let starting_snapshot_id = self.starting_snapshot_id;
             let metrics_recorder = self.metrics_recorder.clone();
+            let snapshot_properties = snapshot_properties.clone();
 
             async move {
                 // reload the table to get the latest state
@@ -1339,7 +1400,9 @@ impl CommitManager {
                             .set_target_branch(to_branch.to_owned())
                             .set_new_data_file_sequence_number(snapshot.sequence_number())
                             .set_check_file_existence(true);
-                        action.set_snapshot_properties(custom_snapshot_properties(snapshot));
+                        let mut merged = custom_snapshot_properties(snapshot);
+                        merged.extend(snapshot_properties.clone());
+                        action.set_snapshot_properties(merged);
                         action
                     } else {
                         return Err(iceberg::Error::new(
@@ -1357,7 +1420,9 @@ impl CommitManager {
                         .set_target_branch(to_branch.to_owned())
                         .set_check_file_existence(true);
                     if let Some(snapshot) = table.metadata().snapshot_for_ref(to_branch) {
-                        action.set_snapshot_properties(custom_snapshot_properties(snapshot));
+                        let mut merged = custom_snapshot_properties(snapshot);
+                        merged.extend(snapshot_properties.clone());
+                        action.set_snapshot_properties(merged);
                     }
                     action
                 };
@@ -3987,6 +4052,76 @@ mod tests {
             snapshot_after.summary().operation,
             iceberg::spec::Operation::Replace,
             "Compaction snapshot operation should be 'replace'"
+        );
+    }
+
+    /// Configured snapshot properties are stamped on the compaction snapshot, merging
+    /// over the config values and the parent's inherited custom properties.
+    #[tokio::test]
+    async fn test_configured_snapshot_properties_set_on_compaction_snapshot() {
+        let env = create_test_env().await;
+        let data_files = write_simple_files(&env.table, &env.warehouse_location, "test", 3).await;
+
+        let mut parent_props = HashMap::new();
+        parent_props.insert("pipeline-id".to_owned(), "pipe-42".to_owned());
+        parent_props.insert("compaction.origin".to_owned(), "parent".to_owned());
+        let updated_table = append_and_commit_with_properties(
+            &env.table,
+            env.catalog.as_ref(),
+            data_files,
+            parent_props,
+        )
+        .await;
+        let total_records_before = updated_table
+            .metadata()
+            .snapshot_for_ref(MAIN_BRANCH)
+            .unwrap()
+            .summary()
+            .additional_properties
+            .get("total-records")
+            .cloned();
+
+        let config = CompactionConfigBuilder::default()
+            .execution(
+                CompactionExecutionConfigBuilder::default()
+                    .snapshot_properties(HashMap::from([
+                        ("compaction.origin".to_owned(), "config".to_owned()),
+                        ("compaction.job".to_owned(), "nightly".to_owned()),
+                        // Standard summary keys are computed by snapshot production
+                        // and must not be stampable.
+                        ("total-records".to_owned(), "999".to_owned()),
+                    ]))
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        let compaction = CompactionBuilder::new(env.catalog.clone(), env.table_ident.clone())
+            .with_config(Arc::new(config))
+            .with_snapshot_properties(HashMap::from([(
+                "compaction.origin".to_owned(),
+                "builder".to_owned(),
+            )]))
+            .build();
+
+        let result = compaction.compact().await.unwrap().unwrap();
+        let final_table = result.table.unwrap();
+        let snapshot_after = final_table.metadata().snapshot_for_ref(MAIN_BRANCH).unwrap();
+        let summary_after = &snapshot_after.summary().additional_properties;
+
+        assert_eq!(
+            snapshot_after.summary().operation,
+            iceberg::spec::Operation::Replace
+        );
+        // Builder value wins over config value, which wins over the inherited parent value.
+        assert_eq!(summary_after.get("compaction.origin").unwrap(), "builder");
+        assert_eq!(summary_after.get("compaction.job").unwrap(), "nightly");
+        // Parent custom properties are still inherited.
+        assert_eq!(summary_after.get("pipeline-id").unwrap(), "pipe-42");
+        // Computed standard keys are not overridden by configured properties.
+        assert_eq!(
+            summary_after.get("total-records"),
+            total_records_before.as_ref()
         );
     }
 

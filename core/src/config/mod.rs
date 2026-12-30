@@ -16,6 +16,8 @@
 
 //! Compaction configuration types and constants.
 
+use std::collections::HashMap;
+
 use derive_builder::Builder;
 use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
@@ -605,6 +607,15 @@ pub struct CompactionExecutionConfig {
     /// How output data files are named. Defaults to [`DataFileNaming::Default`].
     #[builder(default)]
     pub data_file_naming: DataFileNaming,
+
+    /// Custom properties stamped onto the summary of every snapshot produced by a
+    /// compaction commit, on top of the custom properties inherited from the parent
+    /// snapshot. Configured values win on key conflicts with inherited ones.
+    ///
+    /// Standard snapshot summary keys (e.g. `total-records`) are ignored: they are
+    /// computed by snapshot production and must not be overridden.
+    #[builder(default)]
+    pub snapshot_properties: HashMap<String, String>,
 }
 
 /// How compaction names the data files it writes.
