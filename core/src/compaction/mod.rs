@@ -4106,7 +4106,10 @@ mod tests {
 
         let result = compaction.compact().await.unwrap().unwrap();
         let final_table = result.table.unwrap();
-        let snapshot_after = final_table.metadata().snapshot_for_ref(MAIN_BRANCH).unwrap();
+        let snapshot_after = final_table
+            .metadata()
+            .snapshot_for_ref(MAIN_BRANCH)
+            .unwrap();
         let summary_after = &snapshot_after.summary().additional_properties;
 
         assert_eq!(
